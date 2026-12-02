@@ -28,6 +28,7 @@ import {
   findCafeByIdAndApiKey, findCafeByApiKey, findCafeBySlug, syncCafeHeartbeat, getLiveStatus, getStorageUsage, getDatabasePoolMetrics, saveCafeGalleryImage, getCafeGalleryImage, refreshCafeGalleryImage, removeDuplicateCafeSlug, getCafePage,
 } from './db.js';
 import { validatePublicMembershipPlans, type PublicMembershipPlan } from './membership-plans.js';
+import { registerGoogleDriveOAuthBroker } from './google-drive-oauth-broker.ts/google-drive-oauth-broker.ts';
 
 dotenv.config();
 
@@ -107,6 +108,8 @@ function requireHeartbeatSecret(req: Request, res: Response, next: NextFunction)
   next();
 }
 
+
+registerGoogleDriveOAuthBroker(app);
 
 // ==========================================
 // CORS Middleware (Airavoto POS / Tauri Support)
