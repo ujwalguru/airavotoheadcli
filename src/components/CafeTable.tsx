@@ -4,13 +4,15 @@
  */
 
 import React, { useState } from 'react';
-import { Copy, Check, ShieldCheck, ShieldAlert, Store, AlertCircle } from 'lucide-react';
+import { Copy, Check, ShieldCheck, ShieldAlert, Store, AlertCircle, KeyRound } from 'lucide-react';
 import { Cafe } from '../types';
 
 interface CafeTableProps {
   cafes: Cafe[];
   loading: boolean;
   onToggleStatus: (cafe: Cafe) => Promise<void>;
+  onResetPassword: (cafe: Cafe) => void;
+  temporaryLoginStatuses: Record<number, { enabled: boolean; expiresAt: string }>;
   actionLoadingId: number | null;
 }
 
@@ -18,6 +20,8 @@ export const CafeTable: React.FC<CafeTableProps> = ({
   cafes,
   loading,
   onToggleStatus,
+  onResetPassword,
+  temporaryLoginStatuses,
   actionLoadingId,
 }) => {
   const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
@@ -88,6 +92,8 @@ export const CafeTable: React.FC<CafeTableProps> = ({
             const isActionLoading = actionLoadingId === cafe.id;
             const isActive = cafe.status === 'active';
             const isCopied = copiedKeyId === cafe.id;
+            const temporaryLoginEnabled = temporaryLoginStatuses[cafe.id]?.enabled ?? false;
+            const temporaryLoginExpiry = temporaryLoginStatuses[cafe.id]?.expiresAt;
 
             return (
               <tr
@@ -169,19 +175,35 @@ export const CafeTable: React.FC<CafeTableProps> = ({
                 {/* Action Button */}
                 <td className="px-6 py-4 text-right">
                   {isActive ? (
-                    <button
-                      id={`suspend-btn-${cafe.id}`}
-                      type="button"
-                      disabled={isActionLoading}
-                      onClick={() => onToggleStatus(cafe)}
-                      className="px-3 py-1.5 text-xs font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 rounded border border-rose-500/20 transition disabled:opacity-50"
-                    >
-                      {isActionLoading ? (
-                        <span className="inline-block w-3 h-3 border border-rose-400 border-t-transparent rounded-full animate-spin" />
-                      ) : (
-                        'Suspend'
+                    <div className="flex flex-col items-end gap-2">
+                      <button
+                        id={`reset-pos-password-btn-${cafe.id}`}
+                        type="button"
+                        disabled={isActionLoading}
+                        onClick={() => onResetPassword(cafe)}
+                        title={temporaryLoginEnabled ? 'Disable the temporary admin/admin123 recovery login' : 'Enable the temporary admin/admin123 recovery login for 30 days'}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition disabled:opacity-50 ${temporaryLoginEnabled ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/20' : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/20'}`}
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {temporaryLoginEnabled ? 'Disable Temp Login' : 'Enable 30-Day Login'}
+                      </button>
+                      {temporaryLoginEnabled && temporaryLoginExpiry && (
+                        <span className="text-[10px] text-amber-300/80">Expires {formatDate(temporaryLoginExpiry)}</span>
                       )}
-                    </button>
+                      <button
+                        id={`suspend-btn-${cafe.id}`}
+                        type="button"
+                        disabled={isActionLoading}
+                        onClick={() => onToggleStatus(cafe)}
+                        className="px-3 py-1.5 text-xs font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 rounded border border-rose-500/20 transition disabled:opacity-50"
+                      >
+                        {isActionLoading ? (
+                          <span className="inline-block w-3 h-3 border border-rose-400 border-t-transparent rounded-full animate-spin" />
+                        ) : (
+                          'Suspend'
+                        )}
+                      </button>
+                    </div>
                   ) : (
                     <button
                       id={`activate-btn-${cafe.id}`}
