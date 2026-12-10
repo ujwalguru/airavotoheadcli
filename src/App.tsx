@@ -49,8 +49,9 @@ export default function App() {
   // Modals state
   const [isPosTesterOpen, setIsPosTesterOpen] = useState<boolean>(false);
   const [suspendModalCafe, setSuspendModalCafe] = useState<Cafe | null>(null);
-  const [authAction, setAuthAction] = useState<'suspend' | 'delete'>('suspend');
+  const [authAction, setAuthAction] = useState<'suspend' | 'delete' | 'reset'>('suspend');
   const [deleteSelection, setDeleteSelection] = useState<Cafe[]>([]);
+  const [temporaryLoginStatuses, setTemporaryLoginStatuses] = useState<Record<number, { enabled: boolean; expiresAt: string }>>({});
 
   // Check authentication status on startup
   const checkAuth = useCallback(async () => {
@@ -113,6 +114,15 @@ export default function App() {
             suspended: data.cafes.filter((c: Cafe) => c.status === 'suspended').length,
           });
         }
+      }
+      try {
+        const statusRes = await fetch('/api/admin/cafes/password-reset-status', { headers });
+        const statusData = await statusRes.json();
+        if (statusRes.ok && statusData.success && statusData.statuses) {
+          setTemporaryLoginStatuses(statusData.statuses);
+        }
+      } catch (statusError) {
+        console.error('Failed to fetch temporary POS login status:', statusError);
       }
     } catch (err) {
       console.error('Failed to fetch cafes:', err);
@@ -182,6 +192,9 @@ export default function App() {
         active: isActivating ? prev.active + 1 : prev.active - 1,
         suspended: isActivating ? prev.suspended - 1 : prev.suspended + 1,
       }));
+      if (!isActivating) {
+        setTemporaryLoginStatuses((previous) => ({ ...previous, [cafe.id]: { enabled: false, expiresAt: '' } }));
+      }
     } catch (err: any) {
       alert(err.message || 'Error updating cafe status');
     } finally {
@@ -197,6 +210,40 @@ export default function App() {
     } else {
       setAuthAction('suspend');
       setSuspendModalCafe(cafe);
+    }
+  };
+
+  const handleResetPasswordClick = (cafe: Cafe) => {
+    setAuthAction('reset');
+    setDeleteSelection([]);
+    setSuspendModalCafe(cafe);
+  };
+
+  const performTemporaryLoginToggle = async (cafe: Cafe, credentials: { username: string; password: string; otp: string }) => {
+    const enabling = !temporaryLoginStatuses[cafe.id]?.enabled;
+    setActionLoadingId(cafe.id);
+    try {
+      const token = localStorage.getItem('admin_token');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/admin/cafes/${cafe.id}/password-reset`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...credentials, enabled: enabling }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to update temporary POS login');
+      setTemporaryLoginStatuses((previous) => ({
+        ...previous,
+        [cafe.id]: { enabled: Boolean(data.enabled), expiresAt: data.expiresAt || previous[cafe.id]?.expiresAt || '' },
+      }));
+      alert(enabling
+        ? `Temporary POS recovery login enabled for ${cafe.cafe_name}. Username: admin. Password: admin123. It expires in 30 days or after one successful recovery login.`
+        : `Temporary POS recovery login disabled for ${cafe.cafe_name}.`);
+    } catch (err: any) {
+      alert(err.message || 'Error updating temporary POS login');
+    } finally {
+      setActionLoadingId(null);
     }
   };
 
@@ -218,6 +265,11 @@ export default function App() {
       }
       const deletedIds = new Set(targets.map((target) => target.id));
       setCafes((prev) => prev.filter((item) => !deletedIds.has(item.id)));
+      setTemporaryLoginStatuses((previous) => {
+        const next = { ...previous };
+        deletedIds.forEach((id) => delete next[id]);
+        return next;
+      });
       setCounts((prev) => ({ ...prev, total: Math.max(0, prev.total - targets.length), active: Math.max(0, prev.active - targets.filter((target) => target.status === 'active').length), suspended: Math.max(0, prev.suspended - targets.filter((target) => target.status === 'suspended').length) }));
       setDeleteSelection([]);
       setSuspendModalCafe(null);
@@ -426,7 +478,7 @@ export default function App() {
 
                 <button
                   id="refresh-cafes-btn"
-                  onClick={fetchCafes}
+                  onClick={() => fetchCafes()}
                   disabled={loading}
                   title="Refresh cafes"
                   className="p-2 bg-neutral-900 hover:bg-neutral-800 text-neutral-400 rounded-md border border-neutral-800 transition"
@@ -437,12 +489,14 @@ export default function App() {
             </div>
 
             <div className="bg-neutral-900 border border-neutral-800 rounded-xl flex flex-col flex-1 overflow-hidden">
-              <CafeTable
-                cafes={filteredCafes}
-                loading={loading}
-                onToggleStatus={handleToggleStatusClick}
-                actionLoadingId={actionLoadingId}
-              />
+      <CafeTable
+        cafes={filteredCafes}
+        loading={loading}
+        onToggleStatus={handleToggleStatusClick}
+        onResetPassword={handleResetPasswordClick}
+        temporaryLoginStatuses={temporaryLoginStatuses}
+        actionLoadingId={actionLoadingId}
+      />
               <div className="flex items-center justify-between border-t border-neutral-800 px-4 py-3 text-xs text-neutral-400">
                 <span>Page {pagination.page} of {pagination.totalPages}</span>
                 <div className="flex gap-2">
@@ -501,8 +555,9 @@ export default function App() {
         cafe={suspendModalCafe}
         isOpen={!!suspendModalCafe}
         onClose={() => { setSuspendModalCafe(null); setDeleteSelection([]); }}
-        onConfirm={authAction === 'delete' ? performDelete : performToggleStatus}
+        onConfirm={authAction === 'delete' ? performDelete : authAction === 'reset' ? performTemporaryLoginToggle : performToggleStatus}
         action={authAction}
+        temporaryLoginEnabled={Boolean(suspendModalCafe && temporaryLoginStatuses[suspendModalCafe.id]?.enabled)}
         bulkCount={authAction === 'delete' && deleteSelection.length > 1 ? deleteSelection.length : undefined}
       />
 
