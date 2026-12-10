@@ -25,6 +25,7 @@ import {
   getCafeById,
   createCafe,
   updateCafeStatus, deleteCafe,
+  hashCafeTemporaryPassword, issueCafeTemporaryPasswordReset, consumeCafeTemporaryPasswordReset, revokeCafeTemporaryPasswordReset, getCafeTemporaryPasswordResetStatuses,
   findCafeByIdAndApiKey, findCafeByApiKey, findCafeBySlug, syncCafeHeartbeat, getLiveStatus, getStorageUsage, getDatabasePoolMetrics, saveCafeGalleryImage, getCafeGalleryImage, refreshCafeGalleryImage, removeDuplicateCafeSlug, getCafePage,
 } from './db.js';
 import { validatePublicMembershipPlans, type PublicMembershipPlan } from './membership-plans.js';
@@ -602,6 +603,7 @@ app.post('/api/admin/cafes/:id/suspend', requireAdminAuth, async (req: Request, 
       return;
     }
 
+    await revokeCafeTemporaryPasswordReset(id);
     addLog('warn', 'Cafe Suspended', `Cafe #${id} ('${updated.cafe_name}') license suspended by admin.`);
 
     res.json({
@@ -635,6 +637,7 @@ app.delete('/api/admin/cafes/:id', requireAdminAuth, async (req: Request, res: R
       res.status(404).json({ error: 'Not Found', message: `Cafe with ID ${id} not found` });
       return;
     }
+    await revokeCafeTemporaryPasswordReset(id);
     addLog('warn', 'Cafe Deleted', `Cafe #${id} ('${deleted.cafe_name}') permanently deleted by admin.`);
     res.json({ success: true, message: `Cafe #${id} (${deleted.cafe_name}) has been permanently deleted` });
   } catch (err) {
@@ -674,6 +677,63 @@ app.post('/api/admin/cafes/:id/activate', requireAdminAuth, async (req: Request,
   }
 });
 
+/**
+ * GET /api/admin/cafes/password-reset-status
+ * Returns whether the one-time POS recovery login is still available for each cafe.
+ */
+app.get('/api/admin/cafes/password-reset-status', requireAdminAuth, async (_req: Request, res: Response): Promise<void> => {
+  try {
+    res.json({ success: true, statuses: await getCafeTemporaryPasswordResetStatuses() });
+  } catch (err) {
+    console.error('Error fetching temporary POS login status:', err);
+    res.status(500).json({ success: false, message: 'Failed to retrieve temporary POS login status.' });
+  }
+});
+
+/**
+ * POST /api/admin/cafes/:id/password-reset
+ * Enables or disables a cafe-scoped admin/admin123 recovery login for up to 30 days.
+ */
+app.post('/api/admin/cafes/:id/password-reset', requireAdminAuth, rateLimit('admin-cafe-password-reset', 10, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (!actionChallengeMatches(req.body)) {
+      res.status(401).json({ success: false, message: 'Username, password, and valid six-digit OTP are required.' });
+      return;
+    }
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ success: false, message: 'Invalid Cafe ID.' });
+      return;
+    }
+    const cafe = await getCafeById(id);
+    if (!cafe) {
+      res.status(404).json({ success: false, message: 'Cafe not found.' });
+      return;
+    }
+
+    if (req.body?.enabled === false) {
+      await revokeCafeTemporaryPasswordReset(id);
+      addLog('warn', 'POS Recovery Login Disabled', `Temporary POS recovery login was disabled for cafe #${id}.`);
+      res.json({ success: true, enabled: false, message: 'Temporary POS recovery login disabled.' });
+      return;
+    }
+
+    if (cafe.status !== 'active') {
+      res.status(409).json({ success: false, message: 'Activate this cafe before enabling the temporary POS login.' });
+      return;
+    }
+
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const passwordHash = await hashCafeTemporaryPassword('admin123');
+    await issueCafeTemporaryPasswordReset(id, passwordHash, expiresAt);
+    addLog('warn', 'POS Recovery Login Enabled', `Temporary admin recovery login was enabled for cafe #${id} until ${expiresAt}.`);
+    res.json({ success: true, enabled: true, username: 'admin', expiresAt, expiresInSeconds: 30 * 24 * 60 * 60 });
+  } catch (err) {
+    console.error('Error enabling cafe temporary POS login:', err);
+    res.status(500).json({ success: false, message: 'Failed to enable the temporary POS login.' });
+  }
+});
+
 // ==========================================
 // 3. PUBLIC POS REGISTRATION & VERIFICATION
 // ==========================================
@@ -709,6 +769,40 @@ app.post('/api/pos/register', async (req: Request, res: Response): Promise<void>
   } catch (err) {
     console.error('Error auto-registering POS:', err);
     res.status(500).json({ error: 'Internal Server Error', message: 'Failed to auto-register POS' });
+  }
+});
+
+/**
+ * POST /api/pos/auth/temporary-password
+ * Validates and atomically consumes the cafe-scoped admin/admin123 recovery login.
+ * The admin enables it for up to 30 days; successful use requires a new local password.
+ */
+app.post('/api/pos/auth/temporary-password', rateLimit('pos-temporary-password', 8, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
+  try {
+    const apiKey = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!apiKey || username !== 'admin' || !password || password.length > 128) {
+      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      return;
+    }
+
+    const cafe = await findCafeByApiKey(apiKey);
+    if (!cafe || cafe.status !== 'active') {
+      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      return;
+    }
+    const accepted = await consumeCafeTemporaryPasswordReset(cafe.id, password);
+    if (!accepted) {
+      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      return;
+    }
+
+    addLog('info', 'POS Password Reset Used', `A one-time POS password was accepted for cafe #${cafe.id}.`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error verifying POS temporary password:', err);
+    res.status(500).json({ success: false, message: 'Temporary password verification is unavailable. Please try again.' });
   }
 });
 

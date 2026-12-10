@@ -46,6 +46,7 @@ export interface Cafe {
 
 // In-memory / file-based storage path for fallback mode
 const DATA_FILE = path.join(process.cwd(), 'cafes_data.json');
+const TEMPORARY_PASSWORD_FILE = path.join(process.cwd(), 'cafe_temporary_password_resets.json');
 const HEARTBEAT_TIMEOUT_MS = 3 * 60 * 1000;
 const TEMPORARY_IMAGE_MAX_BYTES = 64 * 1024 * 1024;
 const TEMPORARY_IMAGE_MAX_AGE_MS = 3 * 60 * 1000;
@@ -245,6 +246,16 @@ export async function initDatabase(): Promise<{cafeUpserted: boolean, heartbeatU
       `);
       await client.query(`ALTER TABLE cafe_happy_hours_pricing ADD COLUMN IF NOT EXISTS website_visible BOOLEAN DEFAULT TRUE`);
 
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS cafe_temporary_password_resets (
+          cafe_id INTEGER PRIMARY KEY REFERENCES cafes(id) ON DELETE CASCADE,
+          password_hash TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          consumed_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
       // These indexes keep slug lookups, freshness checks, and admin sorting fast as the directory grows.
       await client.query(`CREATE INDEX IF NOT EXISTS idx_cafes_slug_lower ON cafes (lower(slug))`);
       await client.query(`CREATE INDEX IF NOT EXISTS idx_cafes_status ON cafes (status)`);
@@ -307,6 +318,154 @@ function writeLocalCafes(cafes: Cafe[]): void {
   } catch (err) {
     console.error('Error writing local cafes data:', err);
   }
+}
+
+interface CafeTemporaryPasswordReset {
+  passwordHash: string;
+  expiresAt: string;
+  consumedAt: string | null;
+}
+
+function readLocalTemporaryPasswordResets(): Record<string, CafeTemporaryPasswordReset> {
+  try {
+    if (!fs.existsSync(TEMPORARY_PASSWORD_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(TEMPORARY_PASSWORD_FILE, 'utf-8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, CafeTemporaryPasswordReset>
+      : {};
+  } catch (error) {
+    console.error('Error reading temporary password reset store:', error);
+    return {};
+  }
+}
+
+function writeLocalTemporaryPasswordResets(resets: Record<string, CafeTemporaryPasswordReset>): void {
+  const temporaryFile = `${TEMPORARY_PASSWORD_FILE}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.mkdirSync(path.dirname(TEMPORARY_PASSWORD_FILE), { recursive: true });
+  try {
+    fs.writeFileSync(temporaryFile, JSON.stringify(resets, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(temporaryFile, TEMPORARY_PASSWORD_FILE);
+  } catch (error) {
+    if (fs.existsSync(temporaryFile)) fs.unlinkSync(temporaryFile);
+    throw error;
+  }
+}
+
+async function deriveTemporaryPasswordKey(password: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (error, key) => {
+      if (error) reject(error);
+      else resolve(key as Buffer);
+    });
+  });
+}
+
+export async function hashCafeTemporaryPassword(password: string): Promise<string> {
+  if (!password || password.length > 128) throw new Error('Invalid temporary password length.');
+  const salt = crypto.randomBytes(16);
+  const key = await deriveTemporaryPasswordKey(password, salt);
+  return `${salt.toString('hex')}:${key.toString('hex')}`;
+}
+
+async function verifyCafeTemporaryPassword(password: string, storedHash: string): Promise<boolean> {
+  const [saltHex, keyHex, extra] = String(storedHash || '').split(':');
+  if (extra !== undefined || !/^[a-f0-9]{32}$/i.test(saltHex || '') || !/^[a-f0-9]{128}$/i.test(keyHex || '')) return false;
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(keyHex, 'hex');
+  const actual = await deriveTemporaryPasswordKey(password, salt);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+export async function issueCafeTemporaryPasswordReset(cafeId: number, passwordHash: string, expiresAt: string): Promise<void> {
+  if (!Number.isInteger(cafeId) || cafeId <= 0 || !Number.isFinite(Date.parse(expiresAt))) {
+    throw new Error('Invalid temporary password reset parameters.');
+  }
+  if (usePostgres && pgPool) {
+    await pgPool.query(`
+      INSERT INTO cafe_temporary_password_resets (cafe_id, password_hash, expires_at, consumed_at, created_at)
+      VALUES ($1, $2, $3, NULL, CURRENT_TIMESTAMP)
+      ON CONFLICT (cafe_id) DO UPDATE SET
+        password_hash = EXCLUDED.password_hash,
+        expires_at = EXCLUDED.expires_at,
+        consumed_at = NULL,
+        created_at = CURRENT_TIMESTAMP
+    `, [cafeId, passwordHash, expiresAt]);
+    return;
+  }
+  const resets = readLocalTemporaryPasswordResets();
+  resets[String(cafeId)] = { passwordHash, expiresAt, consumedAt: null };
+  writeLocalTemporaryPasswordResets(resets);
+}
+
+export async function consumeCafeTemporaryPasswordReset(cafeId: number, password: string): Promise<boolean> {
+  if (!password || password.length > 128) return false;
+  if (usePostgres && pgPool) {
+    const result = await pgPool.query(
+      'SELECT password_hash, expires_at, consumed_at FROM cafe_temporary_password_resets WHERE cafe_id = $1',
+      [cafeId],
+    );
+    const row = result.rows[0];
+    if (!row || row.consumed_at || new Date(row.expires_at).getTime() <= Date.now()) return false;
+    if (!(await verifyCafeTemporaryPassword(password, String(row.password_hash)))) return false;
+    const consumed = await pgPool.query(`
+      UPDATE cafe_temporary_password_resets
+      SET consumed_at = CURRENT_TIMESTAMP
+      WHERE cafe_id = $1 AND password_hash = $2 AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+      RETURNING cafe_id
+    `, [cafeId, row.password_hash]);
+    return consumed.rows.length === 1;
+  }
+
+  const resets = readLocalTemporaryPasswordResets();
+  const row = resets[String(cafeId)];
+  const expiry = row ? Date.parse(row.expiresAt) : Number.NaN;
+  if (!row || row.consumedAt || !Number.isFinite(expiry) || expiry <= Date.now()) return false;
+  if (!(await verifyCafeTemporaryPassword(password, row.passwordHash))) return false;
+  const latest = readLocalTemporaryPasswordResets();
+  const current = latest[String(cafeId)];
+  if (!current || current.consumedAt || current.passwordHash !== row.passwordHash || Date.parse(current.expiresAt) <= Date.now()) return false;
+  current.consumedAt = new Date().toISOString();
+  writeLocalTemporaryPasswordResets(latest);
+  return true;
+}
+
+export async function revokeCafeTemporaryPasswordReset(cafeId: number): Promise<void> {
+  if (usePostgres && pgPool) {
+    await pgPool.query('DELETE FROM cafe_temporary_password_resets WHERE cafe_id = $1', [cafeId]);
+    return;
+  }
+  const resets = readLocalTemporaryPasswordResets();
+  if (delete resets[String(cafeId)]) writeLocalTemporaryPasswordResets(resets);
+}
+
+export interface CafeTemporaryPasswordResetStatus {
+  enabled: boolean;
+  expiresAt: string;
+}
+
+export async function getCafeTemporaryPasswordResetStatuses(): Promise<Record<number, CafeTemporaryPasswordResetStatus>> {
+  const statuses: Record<number, CafeTemporaryPasswordResetStatus> = {};
+  if (usePostgres && pgPool) {
+    const result = await pgPool.query('SELECT cafe_id, expires_at, consumed_at FROM cafe_temporary_password_resets');
+    for (const row of result.rows) {
+      const expiresAt = new Date(row.expires_at).toISOString();
+      statuses[Number(row.cafe_id)] = {
+        enabled: !row.consumed_at && Date.parse(expiresAt) > Date.now(),
+        expiresAt,
+      };
+    }
+    return statuses;
+  }
+
+  for (const [cafeId, row] of Object.entries(readLocalTemporaryPasswordResets())) {
+    const expiry = Date.parse(row.expiresAt);
+    if (!Number.isInteger(Number(cafeId)) || !Number.isFinite(expiry)) continue;
+    statuses[Number(cafeId)] = {
+      enabled: !row.consumedAt && expiry > Date.now(),
+      expiresAt: row.expiresAt,
+    };
+  }
+  return statuses;
 }
 
 /**
