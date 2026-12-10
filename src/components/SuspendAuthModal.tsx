@@ -6,8 +6,9 @@ interface SuspendAuthModalProps {
   cafe: Cafe | null;
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: (cafe: Cafe, credentials: { username: string; password: string; otp: string }) => Promise<void>;
-  action?: 'suspend' | 'delete';
+  onConfirm: (cafe: Cafe, credentials: { username: string; password: string; otp: string }) => Promise<void>;  
+  action?: 'suspend' | 'delete' | 'reset';
+  temporaryLoginEnabled?: boolean;
   bulkCount?: number;
 }
 
@@ -17,6 +18,7 @@ export const SuspendAuthModal: React.FC<SuspendAuthModalProps> = ({
   onClose,
   onConfirm,
   action = 'suspend',
+  temporaryLoginEnabled = false,
   bulkCount,
 }) => {
   const [username, setUsername] = useState('');
@@ -27,6 +29,7 @@ export const SuspendAuthModal: React.FC<SuspendAuthModalProps> = ({
 
   if (!isOpen || !cafe) return null;
   const isDelete = action === 'delete';
+  const isReset = action === 'reset';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -73,7 +76,7 @@ export const SuspendAuthModal: React.FC<SuspendAuthModalProps> = ({
             </div>
             <div>
               <h2 className="text-lg font-bold text-white">Authorization Required</h2>
-              <p className="text-xs text-neutral-400">{isDelete && bulkCount ? `Delete ${bulkCount} Cafes` : `${isDelete ? 'Delete' : 'Suspend'} Cafe #${cafe.id}`}</p>
+              <p className="text-xs text-neutral-400">{isDelete && bulkCount ? `Delete ${bulkCount} Cafes` : `${isDelete ? 'Delete' : isReset ? `${temporaryLoginEnabled ? 'Disable temporary POS login for' : 'Enable temporary POS login for'}` : 'Suspend'} Cafe #${cafe.id}`}</p>
             </div>
           </div>
           <button
@@ -86,8 +89,8 @@ export const SuspendAuthModal: React.FC<SuspendAuthModalProps> = ({
 
         <div className="p-6">
           <p className="text-sm text-neutral-300 mb-6 leading-relaxed">
-            You are about to {isDelete ? 'permanently delete' : 'suspend'} {bulkCount ? <strong className="text-white">{bulkCount} selected cafes</strong> : <strong className="text-white">{cafe.cafe_name}</strong>}.
-            {isDelete ? 'This removes the cafe records and stored live-monitor data and cannot be undone.' : 'This will immediately revoke their API access.'} Please confirm your admin credentials and OTP to proceed.
+            You are about to {isDelete ? 'permanently delete' : isReset ? (temporaryLoginEnabled ? 'disable the temporary POS recovery login for' : 'enable a temporary POS recovery login for') : 'suspend'} {bulkCount ? <strong className="text-white">{bulkCount} selected cafes</strong> : <strong className="text-white">{cafe.cafe_name}</strong>}.
+            {isDelete ? 'This removes the cafe records and stored live-monitor data and cannot be undone.' : isReset ? (temporaryLoginEnabled ? 'This immediately disables admin / admin123 recovery for this cafe.' : 'This enables the fixed admin / admin123 recovery credentials for one use, expiring in 30 days. A successful POS login consumes it and requires the local admin to set a new password. The fixed password is weaker than a random credential; disable it earlier as soon as recovery is complete.') : 'This will immediately revoke their API access.'} Please confirm your admin credentials and OTP to proceed.
           </p>
 
           {error && (
@@ -159,7 +162,7 @@ export const SuspendAuthModal: React.FC<SuspendAuthModalProps> = ({
                 {loading ? (
                   <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 ) : (
-                  isDelete ? 'Delete Cafe' : 'Suspend Cafe'
+                  isDelete ? 'Delete Cafe' : isReset ? (temporaryLoginEnabled ? 'Disable Temp Login' : 'Enable 30-Day Login') : 'Suspend Cafe'
                 )}
               </button>
             </div>
