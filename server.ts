@@ -13,7 +13,7 @@
  */
 
 import express, { Request, Response, NextFunction } from 'express';
-import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import path from 'path';
 import dotenv from 'dotenv';
 import cookieParser from 'cookie-parser';
@@ -25,7 +25,7 @@ import {
   getCafeById,
   createCafe,
   updateCafeStatus, deleteCafe,
-  hashCafeTemporaryPassword, issueCafeTemporaryPasswordReset, consumeCafeTemporaryPasswordReset, revokeCafeTemporaryPasswordReset, getCafeTemporaryPasswordResetStatuses,
+  hashCafeTemporaryPassword, issueCafeTemporaryPasswordReset, verifyCafeTemporaryPasswordReset, revokeCafeTemporaryPasswordReset, getCafeTemporaryPasswordResetStatuses, getCafeTemporaryPasswordResetStatus,
   findCafeByIdAndApiKey, findCafeByApiKey, findCafeBySlug, syncCafeHeartbeat, getLiveStatus, getStorageUsage, getDatabasePoolMetrics, saveCafeGalleryImage, getCafeGalleryImage, refreshCafeGalleryImage, removeDuplicateCafeSlug, getCafePage,
 } from './db.js';
 import { validatePublicMembershipPlans, type PublicMembershipPlan } from './membership-plans.js';
@@ -679,7 +679,7 @@ app.post('/api/admin/cafes/:id/activate', requireAdminAuth, async (req: Request,
 
 /**
  * GET /api/admin/cafes/password-reset-status
- * Returns whether the one-time POS recovery login is still available for each cafe.
+ * Returns the enabled state and current recovery OTP for each cafe.
  */
 app.get('/api/admin/cafes/password-reset-status', requireAdminAuth, async (_req: Request, res: Response): Promise<void> => {
   try {
@@ -692,7 +692,7 @@ app.get('/api/admin/cafes/password-reset-status', requireAdminAuth, async (_req:
 
 /**
  * POST /api/admin/cafes/:id/password-reset
- * Enables or disables a cafe-scoped admin/admin123 recovery login for up to 30 days.
+ * Enables or disables a cafe-scoped admin/admin123 recovery login until manually disabled.
  */
 app.post('/api/admin/cafes/:id/password-reset', requireAdminAuth, rateLimit('admin-cafe-password-reset', 10, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
   try {
@@ -723,11 +723,11 @@ app.post('/api/admin/cafes/:id/password-reset', requireAdminAuth, rateLimit('adm
       return;
     }
 
-    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const otp = String(randomInt(0, 1_000_000)).padStart(6, '0');
     const passwordHash = await hashCafeTemporaryPassword('admin123');
-    await issueCafeTemporaryPasswordReset(id, passwordHash, expiresAt);
-    addLog('warn', 'POS Recovery Login Enabled', `Temporary admin recovery login was enabled for cafe #${id} until ${expiresAt}.`);
-    res.json({ success: true, enabled: true, username: 'admin', expiresAt, expiresInSeconds: 30 * 24 * 60 * 60 });
+    await issueCafeTemporaryPasswordReset(id, passwordHash, otp);
+    addLog('warn', 'POS Recovery Login Enabled', `Temporary admin recovery login was enabled for cafe #${id}; it remains enabled until manually disabled.`);
+    res.json({ success: true, enabled: true, username: 'admin', otp });
   } catch (err) {
     console.error('Error enabling cafe temporary POS login:', err);
     res.status(500).json({ success: false, message: 'Failed to enable the temporary POS login.' });
@@ -773,9 +773,29 @@ app.post('/api/pos/register', async (req: Request, res: Response): Promise<void>
 });
 
 /**
+ * POST /api/pos/auth/temporary-password-status
+ * Returns the active recovery OTP so the POS login and Render admin panel can show the same code.
+ */
+app.post('/api/pos/auth/temporary-password-status', rateLimit('pos-temporary-password-status', 30, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
+  try {
+    const apiKey = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
+    const cafe = apiKey ? await findCafeByApiKey(apiKey) : null;
+    if (!cafe || cafe.status !== 'active') {
+      res.status(404).json({ success: false, enabled: false, otp: '', message: 'Recovery login is not enabled for this cafe.' });
+      return;
+    }
+    const status = await getCafeTemporaryPasswordResetStatus(cafe.id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, enabled: status.enabled, otp: status.enabled ? status.otp : '' });
+  } catch (err) {
+    console.error('Error checking POS recovery status:', err);
+    res.status(500).json({ success: false, enabled: false, otp: '', message: 'Could not check the cafe recovery status.' });
+  }
+});
+
+/**
  * POST /api/pos/auth/temporary-password
- * Validates and atomically consumes the cafe-scoped admin/admin123 recovery login.
- * The admin enables it for up to 30 days; successful use requires a new local password.
+ * Validates cafe-scoped admin/admin123 recovery credentials while the admin toggle is enabled.
  */
 app.post('/api/pos/auth/temporary-password', rateLimit('pos-temporary-password', 8, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
   try {
@@ -783,22 +803,22 @@ app.post('/api/pos/auth/temporary-password', rateLimit('pos-temporary-password',
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!apiKey || username !== 'admin' || !password || password.length > 128) {
-      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      res.status(401).json({ success: false, message: 'Invalid temporary password or recovery login is disabled.' });
       return;
     }
 
     const cafe = await findCafeByApiKey(apiKey);
     if (!cafe || cafe.status !== 'active') {
-      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      res.status(401).json({ success: false, message: 'Invalid temporary password or recovery login is disabled.' });
       return;
     }
-    const accepted = await consumeCafeTemporaryPasswordReset(cafe.id, password);
+    const accepted = await verifyCafeTemporaryPasswordReset(cafe.id, password);
     if (!accepted) {
-      res.status(401).json({ success: false, message: 'Invalid or expired temporary password.' });
+      res.status(401).json({ success: false, message: 'Invalid temporary password or recovery login is disabled.' });
       return;
     }
 
-    addLog('info', 'POS Password Reset Used', `A one-time POS password was accepted for cafe #${cafe.id}.`);
+    addLog('info', 'POS Recovery Login Used', `Temporary POS admin credentials were accepted for cafe #${cafe.id}.`);
     res.json({ success: true });
   } catch (err) {
     console.error('Error verifying POS temporary password:', err);

@@ -250,11 +250,15 @@ export async function initDatabase(): Promise<{cafeUpserted: boolean, heartbeatU
         CREATE TABLE IF NOT EXISTS cafe_temporary_password_resets (
           cafe_id INTEGER PRIMARY KEY REFERENCES cafes(id) ON DELETE CASCADE,
           password_hash TEXT NOT NULL,
-          expires_at TIMESTAMPTZ NOT NULL,
+          recovery_otp TEXT,
+          expires_at TIMESTAMPTZ,
           consumed_at TIMESTAMPTZ,
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
       `);
+      await client.query(`ALTER TABLE cafe_temporary_password_resets ADD COLUMN IF NOT EXISTS recovery_otp TEXT`);
+      await client.query(`ALTER TABLE cafe_temporary_password_resets ALTER COLUMN expires_at DROP NOT NULL`);
+      await client.query(`UPDATE cafe_temporary_password_resets SET consumed_at = CURRENT_TIMESTAMP WHERE recovery_otp IS NULL AND consumed_at IS NULL`);
 
       // These indexes keep slug lookups, freshness checks, and admin sorting fast as the directory grows.
       await client.query(`CREATE INDEX IF NOT EXISTS idx_cafes_slug_lower ON cafes (lower(slug))`);
@@ -322,7 +326,7 @@ function writeLocalCafes(cafes: Cafe[]): void {
 
 interface CafeTemporaryPasswordReset {
   passwordHash: string;
-  expiresAt: string;
+  recoveryOtp: string;
   consumedAt: string | null;
 }
 
@@ -376,57 +380,44 @@ async function verifyCafeTemporaryPassword(password: string, storedHash: string)
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
-export async function issueCafeTemporaryPasswordReset(cafeId: number, passwordHash: string, expiresAt: string): Promise<void> {
-  if (!Number.isInteger(cafeId) || cafeId <= 0 || !Number.isFinite(Date.parse(expiresAt))) {
+export async function issueCafeTemporaryPasswordReset(cafeId: number, passwordHash: string, recoveryOtp: string): Promise<void> {
+  if (!Number.isInteger(cafeId) || cafeId <= 0 || !/^\d{6}$/.test(recoveryOtp)) {
     throw new Error('Invalid temporary password reset parameters.');
   }
   if (usePostgres && pgPool) {
     await pgPool.query(`
-      INSERT INTO cafe_temporary_password_resets (cafe_id, password_hash, expires_at, consumed_at, created_at)
-      VALUES ($1, $2, $3, NULL, CURRENT_TIMESTAMP)
+      INSERT INTO cafe_temporary_password_resets (cafe_id, password_hash, recovery_otp, expires_at, consumed_at, created_at)
+      VALUES ($1, $2, $3, NULL, NULL, CURRENT_TIMESTAMP)
       ON CONFLICT (cafe_id) DO UPDATE SET
         password_hash = EXCLUDED.password_hash,
-        expires_at = EXCLUDED.expires_at,
+        recovery_otp = EXCLUDED.recovery_otp,
+        expires_at = NULL,
         consumed_at = NULL,
         created_at = CURRENT_TIMESTAMP
-    `, [cafeId, passwordHash, expiresAt]);
+    `, [cafeId, passwordHash, recoveryOtp]);
     return;
   }
   const resets = readLocalTemporaryPasswordResets();
-  resets[String(cafeId)] = { passwordHash, expiresAt, consumedAt: null };
+  resets[String(cafeId)] = { passwordHash, recoveryOtp, consumedAt: null };
   writeLocalTemporaryPasswordResets(resets);
 }
 
-export async function consumeCafeTemporaryPasswordReset(cafeId: number, password: string): Promise<boolean> {
+export async function verifyCafeTemporaryPasswordReset(cafeId: number, password: string): Promise<boolean> {
   if (!password || password.length > 128) return false;
   if (usePostgres && pgPool) {
     const result = await pgPool.query(
-      'SELECT password_hash, expires_at, consumed_at FROM cafe_temporary_password_resets WHERE cafe_id = $1',
+      'SELECT password_hash, recovery_otp, consumed_at FROM cafe_temporary_password_resets WHERE cafe_id = $1',
       [cafeId],
     );
     const row = result.rows[0];
-    if (!row || row.consumed_at || new Date(row.expires_at).getTime() <= Date.now()) return false;
-    if (!(await verifyCafeTemporaryPassword(password, String(row.password_hash)))) return false;
-    const consumed = await pgPool.query(`
-      UPDATE cafe_temporary_password_resets
-      SET consumed_at = CURRENT_TIMESTAMP
-      WHERE cafe_id = $1 AND password_hash = $2 AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP
-      RETURNING cafe_id
-    `, [cafeId, row.password_hash]);
-    return consumed.rows.length === 1;
+    if (!row || row.consumed_at || !/^\d{6}$/.test(String(row.recovery_otp || ''))) return false;
+    return verifyCafeTemporaryPassword(password, String(row.password_hash));
   }
 
   const resets = readLocalTemporaryPasswordResets();
   const row = resets[String(cafeId)];
-  const expiry = row ? Date.parse(row.expiresAt) : Number.NaN;
-  if (!row || row.consumedAt || !Number.isFinite(expiry) || expiry <= Date.now()) return false;
-  if (!(await verifyCafeTemporaryPassword(password, row.passwordHash))) return false;
-  const latest = readLocalTemporaryPasswordResets();
-  const current = latest[String(cafeId)];
-  if (!current || current.consumedAt || current.passwordHash !== row.passwordHash || Date.parse(current.expiresAt) <= Date.now()) return false;
-  current.consumedAt = new Date().toISOString();
-  writeLocalTemporaryPasswordResets(latest);
-  return true;
+  if (!row || row.consumedAt || !/^\d{6}$/.test(String(row.recoveryOtp || ''))) return false;
+  return verifyCafeTemporaryPassword(password, row.passwordHash);
 }
 
 export async function revokeCafeTemporaryPasswordReset(cafeId: number): Promise<void> {
@@ -440,32 +431,39 @@ export async function revokeCafeTemporaryPasswordReset(cafeId: number): Promise<
 
 export interface CafeTemporaryPasswordResetStatus {
   enabled: boolean;
-  expiresAt: string;
+  otp: string;
 }
 
 export async function getCafeTemporaryPasswordResetStatuses(): Promise<Record<number, CafeTemporaryPasswordResetStatus>> {
   const statuses: Record<number, CafeTemporaryPasswordResetStatus> = {};
   if (usePostgres && pgPool) {
-    const result = await pgPool.query('SELECT cafe_id, expires_at, consumed_at FROM cafe_temporary_password_resets');
+    const result = await pgPool.query('SELECT cafe_id, recovery_otp, consumed_at FROM cafe_temporary_password_resets');
     for (const row of result.rows) {
-      const expiresAt = new Date(row.expires_at).toISOString();
+      const otp = String(row.recovery_otp || '');
+      const enabled = !row.consumed_at && /^\d{6}$/.test(otp);
       statuses[Number(row.cafe_id)] = {
-        enabled: !row.consumed_at && Date.parse(expiresAt) > Date.now(),
-        expiresAt,
+        enabled,
+        otp: enabled ? otp : '',
       };
     }
     return statuses;
   }
 
   for (const [cafeId, row] of Object.entries(readLocalTemporaryPasswordResets())) {
-    const expiry = Date.parse(row.expiresAt);
-    if (!Number.isInteger(Number(cafeId)) || !Number.isFinite(expiry)) continue;
+    if (!Number.isInteger(Number(cafeId))) continue;
+    const otp = String(row.recoveryOtp || '');
+    const enabled = !row.consumedAt && /^\d{6}$/.test(otp);
     statuses[Number(cafeId)] = {
-      enabled: !row.consumedAt && expiry > Date.now(),
-      expiresAt: row.expiresAt,
+      enabled,
+      otp: enabled ? otp : '',
     };
   }
   return statuses;
+}
+
+export async function getCafeTemporaryPasswordResetStatus(cafeId: number): Promise<CafeTemporaryPasswordResetStatus> {
+  const statuses = await getCafeTemporaryPasswordResetStatuses();
+  return statuses[cafeId] || { enabled: false, otp: '' };
 }
 
 /**
