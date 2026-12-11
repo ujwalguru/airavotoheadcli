@@ -4,7 +4,7 @@
  */
 
 import React, { useState } from 'react';
-import { Copy, Check, ShieldCheck, ShieldAlert, Store, AlertCircle, KeyRound } from 'lucide-react';
+import { Copy, Check, ShieldCheck, ShieldAlert, Store, AlertCircle, KeyRound, Eye } from 'lucide-react';
 import { Cafe } from '../types';
 
 interface CafeTableProps {
@@ -12,7 +12,8 @@ interface CafeTableProps {
   loading: boolean;
   onToggleStatus: (cafe: Cafe) => Promise<void>;
   onResetPassword: (cafe: Cafe) => void;
-  temporaryLoginStatuses: Record<number, { enabled: boolean; expiresAt: string }>;
+  onViewRecoveryOtp: (cafe: Cafe) => void;
+  temporaryLoginStatuses: Record<number, { enabled: boolean; otp: string }>;
   actionLoadingId: number | null;
 }
 
@@ -21,6 +22,7 @@ export const CafeTable: React.FC<CafeTableProps> = ({
   loading,
   onToggleStatus,
   onResetPassword,
+  onViewRecoveryOtp,
   temporaryLoginStatuses,
   actionLoadingId,
 }) => {
@@ -93,7 +95,7 @@ export const CafeTable: React.FC<CafeTableProps> = ({
             const isActive = cafe.status === 'active';
             const isCopied = copiedKeyId === cafe.id;
             const temporaryLoginEnabled = temporaryLoginStatuses[cafe.id]?.enabled ?? false;
-            const temporaryLoginExpiry = temporaryLoginStatuses[cafe.id]?.expiresAt;
+            const temporaryLoginOtp = temporaryLoginStatuses[cafe.id]?.otp;
 
             return (
               <tr
@@ -181,14 +183,22 @@ export const CafeTable: React.FC<CafeTableProps> = ({
                         type="button"
                         disabled={isActionLoading}
                         onClick={() => onResetPassword(cafe)}
-                        title={temporaryLoginEnabled ? 'Disable the temporary admin/admin123 recovery login' : 'Enable the temporary admin/admin123 recovery login for 30 days'}
+                        title={temporaryLoginEnabled ? 'Disable the admin/admin123 recovery login' : 'Enable the admin/admin123 recovery login until manually disabled'}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition disabled:opacity-50 ${temporaryLoginEnabled ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/20' : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/20'}`}
                       >
                         <KeyRound className="w-3.5 h-3.5" />
-                        {temporaryLoginEnabled ? 'Disable Temp Login' : 'Enable 30-Day Login'}
+                        {temporaryLoginEnabled ? 'Disable Recovery Login' : 'Enable Recovery Login'}
                       </button>
-                      {temporaryLoginEnabled && temporaryLoginExpiry && (
-                        <span className="text-[10px] text-amber-300/80">Expires {formatDate(temporaryLoginExpiry)}</span>
+                      {temporaryLoginEnabled && temporaryLoginOtp && (
+                        <button
+                          id={`view-recovery-otp-btn-${cafe.id}`}
+                          type="button"
+                          onClick={() => onViewRecoveryOtp(cafe)}
+                          className="inline-flex items-center gap-1.5 rounded border border-purple-400/20 bg-purple-500/10 px-3 py-1.5 text-xs font-medium text-purple-200 transition hover:border-purple-300/40 hover:bg-purple-500/20"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          View OTP
+                        </button>
                       )}
                       <button
                         id={`suspend-btn-${cafe.id}`}
