@@ -32,6 +32,7 @@ import { SystemHealthView } from './components/SystemHealthView';
 import { CafeLiveDashboard } from './components/CafeLiveDashboard';
 import { StorageUsageView } from './components/StorageUsageView';
 import { SuspendAuthModal } from './components/SuspendAuthModal';
+import { RecoveryOtpModal } from './components/RecoveryOtpModal';
 
 export default function App() {
   const [currentTab, setCurrentTab] = useState<'dashboard' | 'logs' | 'health' | 'live' | 'storage'>('dashboard');
@@ -51,7 +52,8 @@ export default function App() {
   const [suspendModalCafe, setSuspendModalCafe] = useState<Cafe | null>(null);
   const [authAction, setAuthAction] = useState<'suspend' | 'delete' | 'reset'>('suspend');
   const [deleteSelection, setDeleteSelection] = useState<Cafe[]>([]);
-  const [temporaryLoginStatuses, setTemporaryLoginStatuses] = useState<Record<number, { enabled: boolean; expiresAt: string }>>({});
+  const [temporaryLoginStatuses, setTemporaryLoginStatuses] = useState<Record<number, { enabled: boolean; otp: string }>>({});
+  const [recoveryOtpCafe, setRecoveryOtpCafe] = useState<{ cafeName: string; otp: string } | null>(null);
 
   // Check authentication status on startup
   const checkAuth = useCallback(async () => {
@@ -193,7 +195,7 @@ export default function App() {
         suspended: isActivating ? prev.suspended - 1 : prev.suspended + 1,
       }));
       if (!isActivating) {
-        setTemporaryLoginStatuses((previous) => ({ ...previous, [cafe.id]: { enabled: false, expiresAt: '' } }));
+        setTemporaryLoginStatuses((previous) => ({ ...previous, [cafe.id]: { enabled: false, otp: '' } }));
       }
     } catch (err: any) {
       alert(err.message || 'Error updating cafe status');
@@ -235,15 +237,25 @@ export default function App() {
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to update temporary POS login');
       setTemporaryLoginStatuses((previous) => ({
         ...previous,
-        [cafe.id]: { enabled: Boolean(data.enabled), expiresAt: data.expiresAt || previous[cafe.id]?.expiresAt || '' },
+        [cafe.id]: { enabled: Boolean(data.enabled), otp: data.enabled ? String(data.otp || '') : '' },
       }));
-      alert(enabling
-        ? `Temporary POS recovery login enabled for ${cafe.cafe_name}. Username: admin. Password: admin123. It expires in 30 days or after one successful recovery login.`
-        : `Temporary POS recovery login disabled for ${cafe.cafe_name}.`);
+      if (enabling && data.enabled && data.otp) {
+        setRecoveryOtpCafe({ cafeName: cafe.cafe_name, otp: String(data.otp) });
+      } else if (!enabling) {
+        setRecoveryOtpCafe(null);
+        alert(`Temporary POS recovery login disabled for ${cafe.cafe_name}.`);
+      }
     } catch (err: any) {
       alert(err.message || 'Error updating temporary POS login');
     } finally {
       setActionLoadingId(null);
+    }
+  };
+
+  const handleViewRecoveryOtp = (cafe: Cafe) => {
+    const status = temporaryLoginStatuses[cafe.id];
+    if (status?.enabled && status.otp) {
+      setRecoveryOtpCafe({ cafeName: cafe.cafe_name, otp: status.otp });
     }
   };
 
@@ -494,6 +506,7 @@ export default function App() {
         loading={loading}
         onToggleStatus={handleToggleStatusClick}
         onResetPassword={handleResetPasswordClick}
+        onViewRecoveryOtp={handleViewRecoveryOtp}
         temporaryLoginStatuses={temporaryLoginStatuses}
         actionLoadingId={actionLoadingId}
       />
@@ -551,6 +564,13 @@ export default function App() {
       </main>
 
       {/* Modal: Suspend Authentication */}
+      <RecoveryOtpModal
+        isOpen={!!recoveryOtpCafe}
+        cafeName={recoveryOtpCafe?.cafeName || ''}
+        otp={recoveryOtpCafe?.otp || ''}
+        onClose={() => setRecoveryOtpCafe(null)}
+      />
+
       <SuspendAuthModal
         cafe={suspendModalCafe}
         isOpen={!!suspendModalCafe}
