@@ -779,7 +779,8 @@ app.post('/api/pos/register', async (req: Request, res: Response): Promise<void>
 app.post('/api/pos/auth/temporary-password-status', rateLimit('pos-temporary-password-status', 30, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
   try {
     const apiKey = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
-    const cafe = apiKey ? await findCafeByApiKey(apiKey) : null;
+    const cafeSlug = typeof req.body?.cafe_slug === 'string' ? req.body.cafe_slug.trim() : '';
+    const cafe = cafeSlug ? await findCafeBySlug(cafeSlug) : (apiKey ? await findCafeByApiKey(apiKey) : null);
     if (!cafe || cafe.status !== 'active') {
       res.status(404).json({ success: false, enabled: false, otp: '', message: 'Recovery login is not enabled for this cafe.' });
       return;
@@ -800,14 +801,15 @@ app.post('/api/pos/auth/temporary-password-status', rateLimit('pos-temporary-pas
 app.post('/api/pos/auth/temporary-password', rateLimit('pos-temporary-password', 8, 15 * 60 * 1000), async (req: Request, res: Response): Promise<void> => {
   try {
     const apiKey = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
+    const cafeSlug = typeof req.body?.cafe_slug === 'string' ? req.body.cafe_slug.trim() : '';
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!apiKey || username !== 'admin' || !password || password.length > 128) {
+    if ((!apiKey && !cafeSlug) || username !== 'admin' || !password || password.length > 128) {
       res.status(401).json({ success: false, message: 'Invalid temporary password or recovery login is disabled.' });
       return;
     }
 
-    const cafe = await findCafeByApiKey(apiKey);
+    const cafe = cafeSlug ? await findCafeBySlug(cafeSlug) : await findCafeByApiKey(apiKey);
     if (!cafe || cafe.status !== 'active') {
       res.status(401).json({ success: false, message: 'Invalid temporary password or recovery login is disabled.' });
       return;
